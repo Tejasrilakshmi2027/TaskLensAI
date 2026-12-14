@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+!backend/.env.example
+backend/.env
+backend/tasklens.db
+backend/*.db-shm
+backend/*.db-wal
+__pycache__/
+*.py[cod]
+.pytest_cache/

@@ -1,0 +1,14 @@
+{
+  "name": "TaskLens AI — Turn everyday information into actionable work",
+  "short_name": "TaskLens",
+  "description": "Capture ideas and turn them into organized, actionable work.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f7f6f1",
+  "theme_color": "#f7f6f1",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}
