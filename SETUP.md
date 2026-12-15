@@ -18,7 +18,17 @@ Copy-Item backend\.env.example backend\.env
 Copy-Item .env.example .env
 ```
 
-Set `GEMINI_API_KEY` in `backend\.env` only if you want Gemini-backed extraction. The key stays in the backend process and is never bundled into frontend code. Configure `GEMINI_MODEL` if needed.
+Set `GEMINI_API_KEY` in `backend\.env` only if you want Gemini-backed extraction. The key stays in the backend process and is never bundled into frontend code. Configure `GEMINI_MODEL` if needed. The copied backend example sets `COOKIE_SECURE=false` for local HTTP development; set it to `true` behind HTTPS in every deployed environment. `ALLOWED_ORIGINS` must contain the exact frontend origins.
+
+## Database migration
+
+From the project root:
+
+```powershell
+npm run backend:migrate
+```
+
+Migrations are idempotent and also run at backend startup. Existing single-user task rows are kept as unowned legacy rows and are not assigned to the first account. Existing browser-only tasks are migrated into a separate legacy IndexedDB namespace and are not shown to signed-in accounts.
 
 ## Start the services
 
@@ -38,13 +48,13 @@ For a deployed frontend, set `VITE_API_BASE_URL` to the backend origin before bu
 
 ## Data locations
 
-- Tasks/preferences/reminder history: browser IndexedDB and localStorage.
-- SQLite file: `backend\tasklens.db` by default.
+- Per-account tasks/tombstones: browser IndexedDB. Per-account preferences/reminder history: namespaced localStorage.
+- User accounts, password hashes, sessions, and per-account task records: SQLite at `backend\tasklens.db` by default.
 - Uploaded images and OCR input remain in the browser; OCR text is sent to the configured TaskLens API only after the user requests task suggestions.
 
-There is no sign-in or multi-user separation. The backend should be restricted to a trusted local network until authentication and authorization are added.
+Use HTTPS in production and keep the frontend and API on the same site so the Strict session cookie is sent. Set `COOKIE_SECURE=true` and an exact `ALLOWED_ORIGINS` list. CORS is not authorization. Keep `GEMINI_API_KEY` in a backend secret manager or server environment; never put it in a `VITE_*` variable or commit it. Revoke and replace any key pasted into source or a public issue.
 
-Do not expose the included backend publicly as-is. CORS only controls browser-origin access; it does not prevent direct API requests. A production deployment must add authentication and per-user data isolation, rate limits and quotas for AI endpoints, HTTPS, database backups, and monitoring. Keep `GEMINI_API_KEY` in the backend's secret manager or server environment only; never put it in a `VITE_*` variable or commit it. Revoke and replace any key that has been pasted into a chat, issue, or source file.
+Read [SECURITY.md](./SECURITY.md) for deployment precautions and limitations.
 
 ## Checks
 

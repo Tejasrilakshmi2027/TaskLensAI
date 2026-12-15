@@ -8,13 +8,22 @@ Base URL in development: `http://127.0.0.1:8000`. OpenAPI/Swagger: `/docs`.
 
 Returns service status and whether a Gemini key is configured; it never returns the key.
 
+## Authentication
+
+- `POST /api/auth/register` — body: `{ "name": "...", "email": "...", "password": "..." }`. Creates an account and starts a session.
+- `POST /api/auth/login` — body: `{ "email": "...", "password": "..." }`. Starts a session with a generic invalid-credentials message.
+- `GET /api/auth/session` — returns the signed-in profile and the session's CSRF token.
+- `POST /api/auth/logout` — revokes the current server-side session and clears its cookie.
+
+The session is an opaque HttpOnly cookie; send credentials with browser requests. Keep the returned CSRF token in memory and include it as `X-CSRF-Token` on every mutating API request. Passwords must be at least 12 characters. Sessions expire after seven days. Login is limited to 10 attempts per IP per 15 minutes; registration to 5 per IP per hour.
+
 ## Tasks
 
-- `GET /api/tasks` — list persisted tasks.
-- `POST /api/tasks` — create/upsert one validated task.
-- `PUT /api/tasks/{task_id}` — update a task; path/body IDs must match.
-- `DELETE /api/tasks/{task_id}` — delete one task.
-- `POST /api/tasks/sync` — idempotently upsert a batch and apply `deletedIds` tombstones.
+- `GET /api/tasks` — list tasks owned by the authenticated user.
+- `POST /api/tasks` — create/upsert one validated task for the authenticated user.
+- `PUT /api/tasks/{task_id}` — update an owned task; path/body IDs must match.
+- `DELETE /api/tasks/{task_id}` — delete an owned task.
+- `POST /api/tasks/sync` — idempotently upsert a batch and apply tombstones for the authenticated user only.
 
 Task data includes title, description, category, priority, optional due date/time, reminder, estimated minutes, scheduled start/end, dependencies, completion state, source, and timestamps.
 
@@ -27,6 +36,8 @@ Task data includes title, description, category, priority, optional due date/tim
 
 When Gemini is unavailable, extraction returns `provider: "local"` and a warning; the fallback does not claim to be AI, create tasks from non-actionable text, invent priorities, or assign a deadline unless it recognizes a supported explicit date expression.
 
-## Production constraints
+All task and AI endpoints require a session. `prioritize` and `insights` resolve task IDs against the current user's records; client-supplied task content is not trusted. Requests with another user's IDs receive not-found responses.
 
-This API currently has no authentication, per-user isolation, or rate limiting. Its CORS allowlist is not authorization. Do not expose it publicly until those controls and HTTPS are configured. AI endpoints accept bounded text/task payloads, but upstream Gemini usage is not quota-limited by this service.
+## Deployment constraints
+
+The API uses credentialed CORS and exact origins configured with `ALLOWED_ORIGINS`; CORS is not an authorization boundary. Deploy frontend/API on the same site, use HTTPS, set `COOKIE_SECURE=true`, and maintain SQLite backups. Authentication rate limiting is per client IP and is stored in SQLite; AI endpoint quotas are not implemented. See [SECURITY.md](./SECURITY.md).

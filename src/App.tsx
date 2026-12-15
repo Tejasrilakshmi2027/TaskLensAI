@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   BarChart3, Bell, CalendarDays, Check, ChevronDown, CircleHelp, Command, FileUp, Home,
@@ -11,7 +11,9 @@ import {
 } from "./pages";
 import { localDateString, type Page, type Task } from "./types";
 import { taskApi } from "./api";
-import { addDeletedTaskId, clearDeletedTaskIds, readDeletedTaskIds, readLocalTasks, writeLocalTasks } from "./storage";
+import type { AuthUser } from "./api";
+import { AuthenticationScreen } from "./auth";
+import { addDeletedTaskId, clearDeletedTaskIds, readAccountPreference, readDeletedTaskIds, readLocalTasks, setActiveAccount, writeAccountPreference, writeLocalTasks } from "./storage";
 
 const pageIcons = {
   Home,
@@ -24,7 +26,16 @@ const pageIcons = {
 
 const desktopNavigation: Page[] = ["Home", "Tasks", "Capture", "Planner", "Analytics", "Settings"];
 const mobileNavigation: Page[] = ["Home", "Tasks", "Capture", "Planner", "Settings"];
+const AUTH_CHANGE_KEY = "tasklens.auth-change";
 const initials = (name: string) => name === "there" ? "TL" : name.split(/\s+/).slice(0, 2).map((part) => part[0]?.toUpperCase() ?? "").join("");
+
+function broadcastAuthenticationChange() {
+  try {
+    localStorage.setItem(AUTH_CHANGE_KEY, crypto.randomUUID());
+  } catch (error) {
+    console.error("TaskLens couldn't notify other tabs about an account change.", error);
+  }
+}
 
 function mergeTaskSnapshots(localTasks: Task[], remoteTasks: Task[]): Task[] {
   const merged = new Map(localTasks.map((task) => [task.id, task]));
@@ -36,6 +47,87 @@ function mergeTaskSnapshots(localTasks: Task[], remoteTasks: Task[]): Task[] {
 }
 
 function App() {
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [checkingSession, setCheckingSession] = useState(true);
+  const sessionCheck = useRef(0);
+  const activeUser = useRef<AuthUser | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const handleUnauthorized = () => {
+      sessionCheck.current += 1;
+      if (activeUser.current) broadcastAuthenticationChange();
+      activeUser.current = null;
+      setActiveAccount("");
+      setUser(null);
+      setCheckingSession(false);
+    };
+    const handleAccountChange = (event: StorageEvent) => {
+      if (event.key !== AUTH_CHANGE_KEY) return;
+      const currentCheck = ++sessionCheck.current;
+      setActiveAccount("");
+      activeUser.current = null;
+      setUser(null);
+      setCheckingSession(true);
+      void taskApi.session().then((sessionUser) => {
+        if (active && currentCheck === sessionCheck.current) {
+          setActiveAccount(sessionUser.id);
+          activeUser.current = sessionUser;
+          setUser(sessionUser);
+        }
+      }).catch(() => {
+        if (active && currentCheck === sessionCheck.current) {
+          activeUser.current = null;
+          setUser(null);
+        }
+      }).finally(() => {
+        if (active && currentCheck === sessionCheck.current) setCheckingSession(false);
+      });
+    };
+    window.addEventListener("tasklens:unauthorized", handleUnauthorized);
+    window.addEventListener("storage", handleAccountChange);
+    const currentCheck = ++sessionCheck.current;
+    void taskApi.session().then((sessionUser) => {
+      if (active && currentCheck === sessionCheck.current) {
+        setActiveAccount(sessionUser.id);
+        activeUser.current = sessionUser;
+        setUser(sessionUser);
+      }
+    }).catch(() => {
+      if (active && currentCheck === sessionCheck.current) {
+        activeUser.current = null;
+        setUser(null);
+      }
+    }).finally(() => {
+      if (active && currentCheck === sessionCheck.current) setCheckingSession(false);
+    });
+    return () => {
+      active = false;
+      window.removeEventListener("tasklens:unauthorized", handleUnauthorized);
+      window.removeEventListener("storage", handleAccountChange);
+    };
+  }, []);
+
+  const authenticate = (authenticatedUser: AuthUser) => {
+    setActiveAccount(authenticatedUser.id);
+    activeUser.current = authenticatedUser;
+    setUser(authenticatedUser);
+    broadcastAuthenticationChange();
+  };
+  const logout = async () => {
+    await taskApi.logout();
+    setActiveAccount("");
+    activeUser.current = null;
+    setUser(null);
+    broadcastAuthenticationChange();
+  };
+
+  if (checkingSession) return <main className="auth-page"><p className="loading-banner">Checking your session…</p></main>;
+  if (!user) return <AuthenticationScreen onAuthenticated={authenticate} />;
+  return <AuthenticatedApp key={user.id} user={user} onLogout={logout} />;
+}
+
+function AuthenticatedApp({ user, onLogout }: { user: AuthUser; onLogout: () => Promise<void> }) {
   const [page, setPage] = useState<Page>("Home");
   const [tasks, setTasks] = useState<Task[]>([]);
   const [tasksLoaded, setTasksLoaded] = useState(false);
@@ -48,7 +140,7 @@ function App() {
   const [reminderTick, setReminderTick] = useState(0);
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
-  const [displayName, setDisplayName] = useState(() => localStorage.getItem("tasklens.name") || "there");
+  const [displayName, setDisplayName] = useState(() => readAccountPreference("name") || user.name);
   const [welcomeOpen, setWelcomeOpen] = useState(false);
   const today = localDateString(new Date());
 
@@ -56,43 +148,7 @@ function App() {
     let active = true;
     const initialize = async () => {
       try {
-        let localTasks = await readLocalTasks();
-        if (localTasks.length === 0) {
-          const legacy = localStorage.getItem("tasklens.tasks");
-          if (legacy) {
-            try {
-              const parsed: unknown = JSON.parse(legacy);
-              if (Array.isArray(parsed)) {
-                localTasks = parsed.flatMap((entry): Task[] => {
-                  if (typeof entry !== "object" || entry === null) return [];
-                  const old = entry as Record<string, unknown>;
-                  if (typeof old.id !== "string" || typeof old.title !== "string") return [];
-                  const categoryMap: Record<string, Task["category"]> = { Study: "Education", Ideas: "Other", Personal: "Personal", Work: "Work" };
-                  const priorityMap: Record<string, Task["priority"]> = { Low: "Low", Medium: "Medium", High: "High" };
-                  const now = new Date().toISOString();
-                  return [{
-                    id: old.id,
-                    title: old.title,
-                    description: "",
-                    category: categoryMap[String(old.category)] ?? "Other",
-                    priority: priorityMap[String(old.priority)] ?? "Medium",
-                    ...(typeof old.dueDate === "string" ? { dueDate: old.dueDate } : {}),
-                    ...(typeof old.dueTime === "string" ? { dueTime: old.dueTime } : {}),
-                    completed: old.completed === true,
-                    ...(typeof old.completedAt === "string" ? { completedAt: old.completedAt } : {}),
-                    createdAt: now,
-                    updatedAt: now,
-                    source: "manual",
-                  }];
-                });
-                await writeLocalTasks(localTasks);
-                localStorage.removeItem("tasklens.tasks");
-              }
-            } catch (error) {
-              console.error("TaskLens couldn't migrate existing local tasks.", error);
-            }
-          }
-        }
+        let localTasks = await readLocalTasks(user.id);
         if (!active) return;
         let finalTasks = localTasks;
         setTasks(localTasks);
@@ -102,20 +158,20 @@ function App() {
           await taskApi.health();
           apiAvailable = true;
           setSyncStatus("syncing");
-          const [remoteTasks, deletedIds] = await Promise.all([taskApi.listTasks(), readDeletedTaskIds()]);
+          const [remoteTasks, deletedIds] = await Promise.all([taskApi.listTasks(), readDeletedTaskIds(user.id)]);
           finalTasks = mergeTaskSnapshots(localTasks, remoteTasks).filter((task) => !deletedIds.includes(task.id));
-          await writeLocalTasks(finalTasks);
+          await writeLocalTasks(user.id, finalTasks);
           if (active) setTasks(finalTasks);
           const synchronized = await taskApi.syncTasks(finalTasks, deletedIds);
           finalTasks = mergeTaskSnapshots(finalTasks, synchronized);
-          await writeLocalTasks(finalTasks);
+          await writeLocalTasks(user.id, finalTasks);
           if (active) setTasks(finalTasks);
-          await clearDeletedTaskIds(deletedIds);
+          await clearDeletedTaskIds(user.id, deletedIds);
           if (active) setSyncStatus("synced");
         } catch {
           if (active) setSyncStatus(apiAvailable && navigator.onLine ? "error" : "local");
         }
-        if (active && !localStorage.getItem("tasklens.onboarded") && finalTasks.length === 0) setWelcomeOpen(true);
+        if (active && !readAccountPreference("onboarded") && finalTasks.length === 0) setWelcomeOpen(true);
       } catch (error) {
         console.error("TaskLens couldn't open local task storage.", error);
         if (active) {
@@ -126,7 +182,7 @@ function App() {
     };
     void initialize();
     return () => { active = false; };
-  }, []);
+  }, [user.id]);
 
   useEffect(() => {
     const handleInstallPrompt = (event: Event) => {
@@ -151,8 +207,8 @@ function App() {
 
   const finishOnboarding = (name: string) => {
     const cleanName = name.trim().slice(0, 40) || "there";
-    localStorage.setItem("tasklens.name", cleanName);
-    localStorage.setItem("tasklens.onboarded", "true");
+    writeAccountPreference("name", cleanName);
+    writeAccountPreference("onboarded", "true");
     setDisplayName(cleanName);
     setWelcomeOpen(false);
   };
@@ -163,11 +219,11 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!tasksLoaded || localStorage.getItem("tasklens.notifications") !== "true" || !("Notification" in window) || Notification.permission !== "granted") return;
+    if (!tasksLoaded || readAccountPreference("notifications") !== "true" || !("Notification" in window) || Notification.permission !== "granted") return;
     const now = Date.now();
     let previous: string[] = [];
     try {
-      const parsed: unknown = JSON.parse(localStorage.getItem("tasklens.notified") || "[]");
+      const parsed: unknown = JSON.parse(readAccountPreference("notified") || "[]");
       if (Array.isArray(parsed) && parsed.every((value) => typeof value === "string")) previous = parsed;
     } catch (error) {
       console.error("TaskLens couldn't read its local notification history.", error);
@@ -203,7 +259,7 @@ function App() {
         }
       }
     }
-    if (updated) localStorage.setItem("tasklens.notified", JSON.stringify([...delivered].slice(-500)));
+    if (updated) writeAccountPreference("notified", JSON.stringify([...delivered].slice(-500)));
   }, [tasks, tasksLoaded, reminderTick]);
 
   useEffect(() => {
@@ -211,18 +267,18 @@ function App() {
     let active = true;
     const persist = async () => {
       try {
-        await writeLocalTasks(tasks);
+        await writeLocalTasks(user.id, tasks);
         if (navigator.onLine && syncStatus !== "local") setSyncStatus("syncing");
         if (navigator.onLine) {
-          const deletedIds = await readDeletedTaskIds();
+          const deletedIds = await readDeletedTaskIds(user.id);
           const synchronized = await taskApi.syncTasks(tasks, deletedIds);
           const reconciled = mergeTaskSnapshots(tasks, synchronized);
           const changed = reconciled.some((task) => tasks.find((current) => current.id === task.id)?.updatedAt !== task.updatedAt);
           if (changed) {
-            await writeLocalTasks(reconciled);
+            await writeLocalTasks(user.id, reconciled);
             if (active) setTasks(reconciled);
           }
-          await clearDeletedTaskIds(deletedIds);
+          await clearDeletedTaskIds(user.id, deletedIds);
           if (active) setSyncStatus("synced");
         }
       } catch (error) {
@@ -235,22 +291,22 @@ function App() {
     };
     void persist();
     return () => { active = false; };
-  }, [tasks, tasksLoaded]);
+  }, [tasks, tasksLoaded, user.id]);
 
   useEffect(() => {
     const handleOnline = async () => {
       if (!tasksLoaded) return;
       setSyncStatus("syncing");
       try {
-        const deletedIds = await readDeletedTaskIds();
+        const deletedIds = await readDeletedTaskIds(user.id);
         const synchronized = await taskApi.syncTasks(tasks, deletedIds);
         const reconciled = mergeTaskSnapshots(tasks, synchronized);
         const changed = reconciled.some((task) => tasks.find((current) => current.id === task.id)?.updatedAt !== task.updatedAt);
         if (changed) {
-          await writeLocalTasks(reconciled);
+          await writeLocalTasks(user.id, reconciled);
           setTasks(reconciled);
         }
-        await clearDeletedTaskIds(deletedIds);
+        await clearDeletedTaskIds(user.id, deletedIds);
         setSyncStatus("synced");
       } catch (error) {
         console.error("TaskLens could not synchronize after reconnecting.", error);
@@ -264,7 +320,7 @@ function App() {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
     };
-  }, [tasks, tasksLoaded]);
+  }, [tasks, tasksLoaded, user.id]);
 
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
@@ -344,7 +400,7 @@ function App() {
   };
 
   const deleteTask = (id: string) => {
-    void addDeletedTaskId(id).then(() => {
+    void addDeletedTaskId(user.id, id).then(() => {
       setTasks((current) => current.filter((task) => task.id !== id));
     }).catch((error: unknown) => {
       console.error("TaskLens couldn't save a task deletion for sync.", error);
@@ -382,7 +438,7 @@ function App() {
       case "Analytics":
         return <AnalyticsPage tasks={tasks} />;
       case "Settings":
-        return <SettingsPage tasksCount={tasks.length} displayName={displayName} onNameChange={(name) => { setDisplayName(name); localStorage.setItem("tasklens.name", name); }} installAvailable={Boolean(installPrompt)} onInstall={() => void installApp()} onClearTasks={() => { void Promise.all(tasks.map((task) => addDeletedTaskId(task.id))).then(() => { localStorage.removeItem("tasklens.tasks"); setTasks([]); }).catch((error: unknown) => { console.error("TaskLens couldn't save task deletions.", error); setAppError("Tasks could not be cleared because local sync storage failed."); }); }} />;
+        return <SettingsPage tasksCount={tasks.length} displayName={displayName} email={user.email} onLogout={onLogout} onNameChange={(name) => { setDisplayName(name); writeAccountPreference("name", name); }} installAvailable={Boolean(installPrompt)} onInstall={() => void installApp()} onClearTasks={() => { void Promise.all(tasks.map((task) => addDeletedTaskId(user.id, task.id))).then(() => { setTasks([]); }).catch((error: unknown) => { console.error("TaskLens couldn't save task deletions.", error); setAppError("Tasks could not be cleared because local sync storage failed."); }); }} />;
     }
   };
 
@@ -489,7 +545,7 @@ function HelpDialog({ onClose, onNavigate }: { onClose: () => void; onNavigate: 
         <div className="modal-head"><div><span className="eyebrow">TASKLENS BASICS</span><h2 id="help-title">Help & support</h2></div><button className="icon-button" onClick={onClose} aria-label="Close help"><X size={19} /></button></div>
         <div className="help-content">
           <section><strong>Capture safely</strong><p>OCR stays in your browser. Extracted text is sent to your configured TaskLens API only when you request task suggestions. Speech recognition may use your browser provider.</p></section>
-          <section><strong>Find your tasks</strong><p>Tasks are saved in this browser first. If you configure the optional backend, changes also sync to that single-user service.</p></section>
+          <section><strong>Find your tasks</strong><p>Tasks are saved in an account-specific browser store first and sync to your authenticated TaskLens account when the API is available.</p></section>
           <section><strong>Camera, microphone, and reminders</strong><p>Allow camera or microphone access when prompted. Browser reminders are checked while TaskLens is open; they are not push notifications.</p></section>
         </div>
         <div className="form-actions"><button className="button-quiet" onClick={() => onNavigate("Settings")}>Open settings</button><button className="button-primary" onClick={() => onNavigate("Capture")}>Go to capture</button></div>
@@ -518,10 +574,10 @@ function WelcomeOnboarding({ onComplete }: { onComplete: (name: string) => void 
         <p className="onboarding-description">Catch the notes, ideas, and small commitments on your mind. TaskLens helps you shape them into a calmer plan.</p>
         <form onSubmit={submit}>
           <label className="field-label">What should we call you? <span className="optional-label">optional</span><input value={name} onChange={(event) => setName(event.target.value)} placeholder="Your name" maxLength={40} autoComplete="given-name" /></label>
-          <div className="onboarding-benefits"><span><Check size={14} /> Start with a blank workspace</span><span><Check size={14} /> Local-first, optional API sync</span></div>
+          <div className="onboarding-benefits"><span><Check size={14} /> Start with a blank workspace</span><span><Check size={14} /> Account-scoped local-first storage</span></div>
           <button type="submit" className="button-primary onboarding-submit">Get started <span>→</span></button>
         </form>
-        <p className="onboarding-note">No account needed. The included backend is for single-user local demos.</p>
+        <p className="onboarding-note">Your offline tasks stay on this device under your signed-in account.</p>
       </motion.section>
     </motion.div>
   );

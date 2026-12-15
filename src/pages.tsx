@@ -11,6 +11,7 @@ import {
 } from "recharts";
 import { categories, localDateString, priorities, type Category, type ExtractedTask, type Priority, type Task, type TaskSource } from "./types";
 import { taskApi } from "./api";
+import { readAccountPreference, writeAccountPreference } from "./storage";
 
 export interface TaskEditorValues {
   title: string;
@@ -172,7 +173,7 @@ const isValidClock = (value: string) => {
   return Boolean(match && Number(match[1]) < 24 && Number(match[2]) < 60);
 };
 const readClockPreference = (key: string, fallback: string) => {
-  const value = localStorage.getItem(key);
+  const value = readAccountPreference(key.replace("tasklens.", ""));
   return value && isValidClock(value) ? value : fallback;
 };
 
@@ -660,7 +661,7 @@ export function PlannerPage({ tasks, onToggle, onEditTask, onScheduleTasks }: { 
 const chartColors = ["#8973d2", "#b4cc72", "#e7a282", "#a9b5b5", "#e7bb67", "#89a9a0"];
 export function AnalyticsPage({ tasks }: { tasks: Task[] }) {
   const [range, setRange] = useState<"7 days" | "30 days">("7 days");
-  const weekStart = localStorage.getItem("tasklens.weekStart") || "Monday";
+  const weekStart = readAccountPreference("weekStart") || "Monday";
   const days = range === "7 days" ? 7 : 30;
   const weekStartDay = weekStart === "Sunday" ? 0 : 1;
   const todayDate = new Date();
@@ -700,14 +701,16 @@ export function AnalyticsPage({ tasks }: { tasks: Task[] }) {
   );
 }
 
-export function SettingsPage({ tasksCount, displayName, onNameChange, onClearTasks, installAvailable, onInstall }: { tasksCount: number; displayName: string; onNameChange: (name: string) => void; onClearTasks: () => void; installAvailable: boolean; onInstall: () => void }) {
-  const [notifications, setNotifications] = useState(() => localStorage.getItem("tasklens.notifications") === "true");
-  const [weekStart, setWeekStart] = useState(() => localStorage.getItem("tasklens.weekStart") || "Monday");
+export function SettingsPage({ tasksCount, displayName, email, onNameChange, onClearTasks, onLogout, installAvailable, onInstall }: { tasksCount: number; displayName: string; email: string; onNameChange: (name: string) => void; onClearTasks: () => void; onLogout: () => Promise<void>; installAvailable: boolean; onInstall: () => void }) {
+  const [notifications, setNotifications] = useState(() => readAccountPreference("notifications") === "true");
+  const [weekStart, setWeekStart] = useState(() => readAccountPreference("weekStart") || "Monday");
   const [workStart, setWorkStart] = useState(() => readClockPreference("tasklens.workdayStart", "09:00"));
   const [workEnd, setWorkEnd] = useState(() => readClockPreference("tasklens.workdayEnd", "17:00"));
   const [saved, setSaved] = useState(false);
   const [resetMessage, setResetMessage] = useState("");
   const [settingsError, setSettingsError] = useState("");
+  const [logoutError, setLogoutError] = useState("");
+  const [loggingOut, setLoggingOut] = useState(false);
   const toggleNotifications = async () => {
     const next = !notifications;
     setSettingsError("");
@@ -730,21 +733,21 @@ export function SettingsPage({ tasksCount, displayName, onNameChange, onClearTas
       }
     }
     setNotifications(next);
-    localStorage.setItem("tasklens.notifications", String(next));
+    writeAccountPreference("notifications", String(next));
     setSaved(true);
     window.setTimeout(() => setSaved(false), 1800);
   };
   const changeWeekStart = (value: string) => {
     setWeekStart(value);
-    localStorage.setItem("tasklens.weekStart", value);
+    writeAccountPreference("weekStart", value);
     setSaved(true);
     window.setTimeout(() => setSaved(false), 1800);
   };
   const updateWorkHours = (start: string, end: string) => {
     setWorkStart(start);
     setWorkEnd(end);
-    localStorage.setItem("tasklens.workdayStart", start);
-    localStorage.setItem("tasklens.workdayEnd", end);
+    writeAccountPreference("workdayStart", start);
+    writeAccountPreference("workdayEnd", end);
     setSaved(true);
     window.setTimeout(() => setSaved(false), 1800);
   };
@@ -758,12 +761,12 @@ export function SettingsPage({ tasksCount, displayName, onNameChange, onClearTas
     <div className="standard-page settings-page">
       <PageTitle eyebrow="MAKE IT YOURS" title="Settings" description="A few thoughtful details to make TaskLens feel like yours." />
       <div className="settings-layout">
-        <section className="settings-card"><div className="settings-section-head"><div className="settings-section-icon"><Target size={17} /></div><div><h2>Your workspace</h2><p>About this TaskLens setup.</p></div></div><div className="settings-row"><div><strong>Workspace name</strong><span>A familiar place for all your ideas.</span></div><span className="settings-value">My workspace</span></div><div className="settings-row"><div><strong>Tasks on this device</strong><span>Saved locally in your browser.</span></div><span className="settings-value">{tasksCount} tasks</span></div><div className="settings-row"><div><strong>Your name</strong><span>Used in your dashboard greeting.</span></div><input className="settings-edit-input" aria-label="Your name" value={displayName === "there" ? "" : displayName} placeholder="Add your name" maxLength={40} onChange={(event) => onNameChange(event.target.value || "there")} /></div></section>
+        <section className="settings-card"><div className="settings-section-head"><div className="settings-section-icon"><Target size={17} /></div><div><h2>Your profile</h2><p>Account details and this device's workspace.</p></div></div><div className="settings-row"><div><strong>Email</strong><span>Signed-in account</span></div><span className="settings-value">{email}</span></div><div className="settings-row"><div><strong>Your name</strong><span>Used in your dashboard greeting.</span></div><input className="settings-edit-input" aria-label="Your name" value={displayName === "there" ? "" : displayName} placeholder="Add your name" maxLength={40} onChange={(event) => onNameChange(event.target.value || "there")} /></div><div className="settings-row"><div><strong>Sign out</strong><span>End this session on this device.</span></div><button className="button-quiet" disabled={loggingOut} onClick={() => { setLoggingOut(true); setLogoutError(""); void onLogout().catch((error: unknown) => setLogoutError(error instanceof Error ? error.message : "Sign out failed.")).finally(() => setLoggingOut(false)); }}>{loggingOut ? "Signing out…" : "Sign out"}</button></div>{logoutError && <p className="settings-feedback settings-error"><AlertCircle size={14} />{logoutError}</p>}</section>
         <section className="settings-card"><div className="settings-section-head"><div className="settings-section-icon settings-icon-violet"><Sparkles size={17} /></div><div><h2>Your preferences</h2><p>Make the little things work your way.</p></div></div><div className="settings-row"><div><strong>Task reminders</strong><span>Browser reminders are checked while the app is open.</span></div><button className={`toggle-switch ${notifications ? "toggle-on" : ""}`} role="switch" aria-checked={notifications} aria-label="Task reminders" onClick={() => void toggleNotifications()}><i /></button></div>{settingsError && <p className="settings-feedback settings-error"><AlertCircle size={14} />{settingsError}</p>}<div className="settings-row"><div><strong>Week starts on</strong><span>Used to display your weekly activity.</span></div><select className="settings-select" value={weekStart} onChange={(event) => changeWeekStart(event.target.value)}><option>Monday</option><option>Sunday</option></select></div><div className="settings-row"><div><strong>Working hours</strong><span>Planner uses this available-time window.</span></div><span className="work-hours-inputs"><input aria-label="Workday starts" type="time" value={workStart} onChange={(event) => updateWorkHours(event.target.value, workEnd)} /><span>to</span><input aria-label="Workday ends" type="time" value={workEnd} onChange={(event) => updateWorkHours(workStart, event.target.value)} /></span></div><div className="settings-row"><div><strong>Appearance</strong><span>TaskLens is designed in warm light mode.</span></div><span className="appearance-chip"><span /> Warm light</span></div>{installAvailable && <div className="settings-row"><div><strong>Install TaskLens</strong><span>Add the app to your device home screen.</span></div><button className="button-primary" onClick={onInstall}>Install app</button></div>}</section>
         <section className="settings-card settings-danger-card"><div className="settings-section-head"><div className="settings-section-icon settings-icon-coral"><RotateCcw size={17} /></div><div><h2>Local data</h2><p>Clear the tasks stored on this device.</p></div></div><div className="settings-row"><div><strong>Clear all tasks</strong><span>This permanently removes all locally saved tasks.</span></div><button className="button-danger" onClick={clearAll}><Trash2 size={14} /> Clear tasks</button></div>{resetMessage && <p className="settings-feedback"><Check size={14} /> {resetMessage}</p>}</section>
       </div>
       {saved && <div className="save-toast"><Check size={14} /> Preference saved</div>}
-      <p className="settings-footer">TaskLens AI · Tasks are stored in IndexedDB; preferences are stored in this browser.</p>
+      <p className="settings-footer">TaskLens AI · Each account has a separate local task store on this device.</p>
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -18,15 +19,34 @@ import httpx
 from app.ai_service import extract, local_extract
 from app.main import app
 from app.models import ExtractRequest, ExtractedTask
+from app.auth import hash_session_token
+from app import database
 
 
 class TaskLensApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         os.environ["DATABASE_PATH"] = str(Path(self.temp_dir.name) / "tasks.db")
+        os.environ["COOKIE_SECURE"] = "false"
         os.environ.pop("GEMINI_API_KEY", None)
         self.client_context = TestClient(app)
         self.client = self.client_context.__enter__()
+        registration = self.client.post("/api/auth/register", json={
+            "name": "Test User",
+            "email": "test@example.com",
+            "password": "secure-test-password-1",
+        })
+        self.assertEqual(registration.status_code, 201)
+        with database.connection() as db:
+            password_hash = db.execute("SELECT password_hash FROM users WHERE id = ?", (registration.json()["user"]["id"],)).fetchone()["password_hash"]
+        self.assertTrue(password_hash.startswith("scrypt$"))
+        self.assertNotIn("secure-test-password-1", password_hash)
+        cookie = registration.headers["set-cookie"].lower()
+        self.assertIn("httponly", cookie)
+        self.assertIn("samesite=strict", cookie)
+        self.assertIn("path=/api", cookie)
+        self.client.headers.update({"X-CSRF-Token": registration.json()["csrfToken"]})
+        self.user_id = registration.json()["user"]["id"]
         self.task = {
             "id": "test-task-1",
             "title": "Finish the lab report",
@@ -60,6 +80,143 @@ class TaskLensApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), [])
         self.assertEqual(self.client.get("/api/tasks").json(), [])
+
+    def test_registration_rejects_duplicate_and_invalid_credentials(self) -> None:
+        duplicate = self.client.post("/api/auth/register", json={
+            "name": "Different Name",
+            "email": "TEST@example.com",
+            "password": "secure-test-password-2",
+        })
+        self.assertEqual(duplicate.status_code, 409)
+        invalid = self.client.post("/api/auth/register", json={
+            "name": " ",
+            "email": "not-an-email",
+            "password": "short",
+        })
+        self.assertEqual(invalid.status_code, 422)
+
+    def test_login_is_rate_limited(self) -> None:
+        for _ in range(10):
+            response = self.client.post("/api/auth/login", json={
+                "email": "missing@example.com",
+                "password": "wrong-password-123",
+            })
+            self.assertEqual(response.status_code, 401)
+        limited = self.client.post("/api/auth/login", json={
+            "email": "missing@example.com",
+            "password": "wrong-password-123",
+        })
+        self.assertEqual(limited.status_code, 429)
+
+    def test_login_and_logout(self) -> None:
+        self.client.post("/api/auth/logout")
+        response = self.client.post("/api/auth/login", json={
+            "email": "test@example.com",
+            "password": "secure-test-password-1",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.client.headers["X-CSRF-Token"] = response.json()["csrfToken"]
+        self.assertEqual(self.client.get("/api/auth/session").json()["user"]["id"], self.user_id)
+        self.assertEqual(self.client.post("/api/auth/logout").status_code, 204)
+        self.assertEqual(self.client.get("/api/tasks").status_code, 401)
+
+    def test_failed_login_and_expired_session(self) -> None:
+        self.client.post("/api/auth/logout")
+        failed = self.client.post("/api/auth/login", json={
+            "email": "test@example.com",
+            "password": "wrong-password-123",
+        })
+        self.assertEqual(failed.status_code, 401)
+        self.assertEqual(failed.json()["detail"], "Email or password is incorrect.")
+        logged_in = self.client.post("/api/auth/login", json={
+            "email": "test@example.com",
+            "password": "secure-test-password-1",
+        })
+        self.assertEqual(logged_in.status_code, 200)
+        token = self.client.cookies.get("tasklens_session")
+        session_hash = hash_session_token(token)
+        with database.connection() as db:
+            db.execute("UPDATE sessions SET expires_at = '2000-01-01T00:00:00+00:00' WHERE token_hash = ?", (session_hash,))
+        self.assertEqual(self.client.get("/api/tasks").status_code, 401)
+
+    def test_unauthenticated_and_csrf_protected_requests(self) -> None:
+        self.client.post("/api/auth/logout")
+        self.assertEqual(self.client.get("/api/tasks").status_code, 401)
+        self.assertEqual(self.client.post("/api/tasks", json=self.task).status_code, 401)
+        self.assertEqual(self.client.post("/api/ai/summarize", json={"text": "private text"}).status_code, 401)
+        self.assertEqual(self.client.post("/api/ai/extract-tasks", json={"text": "Write a report"}).status_code, 401)
+        self.assertEqual(self.client.post("/api/ai/prioritize", json={"tasks": []}).status_code, 401)
+        self.assertEqual(self.client.post("/api/ai/insights", json={"tasks": [], "timezone": "UTC"}).status_code, 401)
+        response = self.client.post("/api/auth/login", json={
+            "email": "test@example.com",
+            "password": "secure-test-password-1",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.client.headers.pop("X-CSRF-Token", None)
+        self.assertEqual(self.client.post("/api/tasks", json=self.task).status_code, 403)
+
+    def test_existing_unowned_tasks_migrate_without_being_assigned_to_an_account(self) -> None:
+        original_path = os.environ["DATABASE_PATH"]
+        migration_path = Path(self.temp_dir.name) / "legacy.db"
+        try:
+            os.environ["DATABASE_PATH"] = str(migration_path)
+            with sqlite3.connect(migration_path) as db:
+                db.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
+                db.execute("INSERT INTO tasks VALUES (?, ?, ?)", (
+                    self.task["id"],
+                    json.dumps(self.task),
+                    self.task["updatedAt"],
+                ))
+            database.initialize()
+            with database.connection() as db:
+                row = db.execute("SELECT user_id FROM tasks WHERE id = ?", (self.task["id"],)).fetchone()
+            self.assertIsNone(row["user_id"])
+            self.assertEqual(database.list_tasks(self.user_id), [])
+        finally:
+            os.environ["DATABASE_PATH"] = original_path
+
+    def test_tasks_are_isolated_between_accounts_for_crud_and_sync(self) -> None:
+        self.assertEqual(self.client.post("/api/tasks", json=self.task).status_code, 201)
+        second = TestClient(app)
+        try:
+            registered = second.post("/api/auth/register", json={
+                "name": "Other User",
+                "email": "other@example.com",
+                "password": "secure-test-password-2",
+            })
+            second.headers.update({"X-CSRF-Token": registered.json()["csrfToken"]})
+            self.assertEqual(second.get("/api/tasks").json(), [])
+            hidden_update = second.put(f"/api/tasks/{self.task['id']}", json={**self.task, "title": "stolen"})
+            self.assertEqual(hidden_update.status_code, 404)
+            self.assertEqual(second.delete(f"/api/tasks/{self.task['id']}").status_code, 404)
+            sync = second.post("/api/tasks/sync", json={"tasks": [], "deletedIds": [self.task["id"]]})
+            self.assertEqual(sync.json(), [])
+            self.assertEqual(self.client.get("/api/tasks").json()[0]["title"], self.task["title"])
+            same_id = second.post("/api/tasks", json={**self.task, "title": "Other account task"})
+            self.assertEqual(same_id.status_code, 201)
+            self.assertEqual(second.get("/api/tasks").json()[0]["title"], "Other account task")
+            self.assertEqual(self.client.get("/api/tasks").json()[0]["title"], self.task["title"])
+        finally:
+            second.close()
+
+    def test_account_switching_returns_only_the_active_account_tasks(self) -> None:
+        self.client.post("/api/tasks", json=self.task)
+        self.assertEqual(self.client.post("/api/auth/logout").status_code, 204)
+        other = self.client.post("/api/auth/register", json={
+            "name": "Second User",
+            "email": "second@example.com",
+            "password": "secure-test-password-2",
+        })
+        self.assertEqual(other.status_code, 201)
+        self.client.headers["X-CSRF-Token"] = other.json()["csrfToken"]
+        self.assertEqual(self.client.get("/api/tasks").json(), [])
+        self.client.post("/api/auth/logout")
+        first = self.client.post("/api/auth/login", json={
+            "email": "test@example.com",
+            "password": "secure-test-password-1",
+        })
+        self.client.headers["X-CSRF-Token"] = first.json()["csrfToken"]
+        self.assertEqual(self.client.get("/api/tasks").json()[0]["title"], self.task["title"])
 
     def test_sync_upsert_does_not_duplicate_records(self) -> None:
         for _ in range(2):
@@ -108,6 +265,7 @@ class TaskLensApiTests(unittest.TestCase):
         self.assertEqual(body["tasks"][1]["category"], "Education")
 
     def test_productivity_insight_uses_real_task_counts(self) -> None:
+        self.client.post("/api/tasks", json=self.task)
         response = self.client.post("/api/ai/insights", json={"tasks": [self.task], "timezone": "UTC"})
         self.assertEqual(response.status_code, 200)
         body = response.json()
@@ -119,6 +277,15 @@ class TaskLensApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["provider"], "local")
         self.assertIn("Finish the lab report", response.json()["summary"])
+
+    def test_ai_task_analysis_uses_owned_server_records_not_client_payload(self) -> None:
+        self.client.post("/api/tasks", json=self.task)
+        altered = {**self.task, "completed": True, "priority": "Low"}
+        response = self.client.post("/api/ai/insights", json={"tasks": [altered], "timezone": "UTC"})
+        self.assertEqual(response.status_code, 200)
+        foreign = {**self.task, "id": "not-owned"}
+        response = self.client.post("/api/ai/insights", json={"tasks": [foreign], "timezone": "UTC"})
+        self.assertEqual(response.status_code, 404)
 
     def test_local_extraction_keeps_missing_dates_unknown(self) -> None:
         response = local_extract(ExtractRequest(text="Finish the database assignment", source="voice", timezone="UTC"))

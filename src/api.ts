@@ -1,6 +1,25 @@
 import { localDateString, type Category, type ExtractResponse, type Priority, type Task, type TaskSource } from "./types";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "";
+let csrfToken = "";
+
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+}
+
+interface AuthResponse {
+  user: AuthUser;
+  csrfToken: string;
+}
+
+class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
 
 function inferLocalPriority(text: string): Priority | null {
   if (/\b(urgent|immediately|asap|critical)\b/i.test(text)) return "Urgent";
@@ -70,15 +89,32 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = 12000): 
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const method = (init?.method ?? "GET").toUpperCase();
+    const headers = new Headers(init?.headers);
+    headers.set("Content-Type", "application/json");
+    if (!["GET", "HEAD", "OPTIONS"].includes(method) && csrfToken && !path.startsWith("/api/auth/login") && !path.startsWith("/api/auth/register")) {
+      headers.set("X-CSRF-Token", csrfToken);
+    }
     const response = await fetch(`${API_BASE}${path}`, {
       ...init,
+      credentials: "include",
       signal: controller.signal,
-      headers: { "Content-Type": "application/json", ...init?.headers },
+      headers,
     });
     if (!response.ok) {
-      const body = await response.json().catch(() => null) as { detail?: string } | null;
-      throw new Error(body?.detail || `TaskLens API request failed (${response.status}).`);
+      const body = await response.json().catch(() => null) as { detail?: unknown } | null;
+      if (response.status === 401 && !path.startsWith("/api/auth/login") && !path.startsWith("/api/auth/register")) {
+        csrfToken = "";
+        window.dispatchEvent(new Event("tasklens:unauthorized"));
+      }
+      const detail = typeof body?.detail === "string"
+        ? body.detail
+        : Array.isArray(body?.detail)
+          ? body.detail.map((item) => typeof item === "object" && item !== null && "msg" in item ? String(item.msg) : "").filter(Boolean).join(" ")
+          : "";
+      throw new ApiError(detail || `TaskLens API request failed (${response.status}).`, response.status);
     }
+    if (response.status === 204) return undefined as T;
     return await response.json() as T;
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") {
@@ -91,6 +127,25 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = 12000): 
 }
 
 export const taskApi = {
+  async session(): Promise<AuthUser> {
+    const response = await request<AuthResponse>("/api/auth/session");
+    csrfToken = response.csrfToken;
+    return response.user;
+  },
+  async register(name: string, email: string, password: string): Promise<AuthUser> {
+    const response = await request<AuthResponse>("/api/auth/register", { method: "POST", body: JSON.stringify({ name, email, password }) });
+    csrfToken = response.csrfToken;
+    return response.user;
+  },
+  async login(email: string, password: string): Promise<AuthUser> {
+    const response = await request<AuthResponse>("/api/auth/login", { method: "POST", body: JSON.stringify({ email, password }) });
+    csrfToken = response.csrfToken;
+    return response.user;
+  },
+  async logout(): Promise<void> {
+    await request<void>("/api/auth/logout", { method: "POST" });
+    csrfToken = "";
+  },
   health: () => request<{ status: string; ai_configured: boolean }>("/api/health", undefined, 5000),
   listTasks: () => request<Task[]>("/api/tasks", undefined, 8000),
   syncTasks: (tasks: Task[], deletedIds: string[]) => request<Task[]>("/api/tasks/sync", { method: "POST", body: JSON.stringify({ tasks, deletedIds }) }, 15000),
@@ -98,6 +153,7 @@ export const taskApi = {
     try {
       return await request<ExtractResponse>("/api/ai/extract-tasks", { method: "POST", body: JSON.stringify({ text, source, timezone }) }, 25000);
     } catch (error) {
+      if (error instanceof ApiError && [401, 403, 422, 429].includes(error.status)) throw error;
       const action = "(?:i\\s+)?(?:need|have|must|prepare|submit|finish|complete|attend|study|review|send|call|book|write|pay|schedule|start|read|meet|buy|create|update|check|clean|organize|plan)";
       const separator = new RegExp("\\n+|;\\s*|,\\s*(?:and\\s+)?(?=" + action + "\\b)|\\s+and\\s+(?=" + action + "\\b)|(?<=[.!?])\\s+(?=[A-Z0-9])", "i");
       const parts = text.split(separator).map((part) => part.trim().replace(/^[-•*]\s*/, "")).filter((part) => part && new RegExp("\\b" + action + "\\b", "i").test(part));
@@ -132,6 +188,7 @@ export const taskApi = {
     try {
       return await request<{ insight: string; provider: "gemini" | "local" }>("/api/ai/insights", { method: "POST", body: JSON.stringify({ tasks, timezone }) }, 25000);
     } catch (error) {
+      if (error instanceof ApiError && [401, 403, 422, 429].includes(error.status)) throw error;
       const today = localDateString(new Date());
       const completedToday = tasks.filter((task) => task.completed && task.completedAt === today).length;
       const overdue = tasks.filter((task) => !task.completed && task.dueDate && task.dueDate < today).length;

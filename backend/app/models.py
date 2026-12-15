@@ -2,11 +2,61 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Literal
+import re
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Priority = Literal["Low", "Medium", "High", "Urgent"]
 Category = Literal["Education", "Work", "Personal", "Meetings", "Health", "Other"]
 Source = Literal["manual", "ocr", "voice", "ai"]
+
+
+class RegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=80)
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=12, max_length=128)
+
+    @field_validator("name")
+    @classmethod
+    def name_must_not_be_blank(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            raise ValueError("Name must not be blank.")
+        return clean
+
+    @field_validator("email")
+    @classmethod
+    def email_must_be_valid(cls, value: str) -> str:
+        clean = value.strip().lower()
+        if not re.fullmatch(r"[^@\s]{1,64}@[^@\s.]+(?:\.[^@\s.]+)+", clean):
+            raise ValueError("Enter a valid email address.")
+        return clean
+
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def email_must_be_valid(cls, value: str) -> str:
+        clean = value.strip().lower()
+        if not re.fullmatch(r"[^@\s]{1,64}@[^@\s.]+(?:\.[^@\s.]+)+", clean):
+            raise ValueError("Enter a valid email address.")
+        return clean
+
+
+class UserProfile(BaseModel):
+    id: str
+    name: str
+    email: str
+
+
+class AuthenticatedUser(UserProfile):
+    csrf_token: str
 
 
 class TaskRecord(BaseModel):
@@ -69,10 +119,24 @@ class TaskRecord(BaseModel):
             timestamp = timestamp.replace(tzinfo=timezone.utc)
         return timestamp.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
+    @field_validator("dependsOn")
+    @classmethod
+    def dependencies_must_have_valid_ids(cls, values: list[str]) -> list[str]:
+        if any(not value or len(value) > 80 for value in values):
+            raise ValueError("Dependency IDs must contain between 1 and 80 characters.")
+        return values
+
 
 class TaskSyncRequest(BaseModel):
     tasks: list[TaskRecord] = Field(max_length=1000)
     deletedIds: list[str] = Field(default_factory=list, max_length=1000)
+
+    @field_validator("deletedIds")
+    @classmethod
+    def deleted_ids_must_be_valid(cls, values: list[str]) -> list[str]:
+        if any(not value or len(value) > 80 for value in values):
+            raise ValueError("Deleted task IDs must contain between 1 and 80 characters.")
+        return values
 
 
 class ExtractRequest(BaseModel):
